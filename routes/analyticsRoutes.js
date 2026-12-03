@@ -68,15 +68,10 @@ router.get('/top-performers', protect, async (req, res) => {
       },
       {
         $limit: parseInt(limit)
-      },
-      {
-        $addFields: {
-          rank: { $add: [{ $indexOfArray: [[], null] }, 1] } // rank is set via JS below
-        }
       }
     ]);
 
-    // Add rank manually (aggregation doesn't have a native rank function without $setWindowFields)
+    // Add rank in JS (would need $setWindowFields, Mongo 5+, to do this in the pipeline)
     const ranked = results.map((item, index) => ({
       rank: index + 1,
       ...item

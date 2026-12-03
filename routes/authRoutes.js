@@ -3,6 +3,15 @@ const router = express.Router();
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { protect } = require('../middleware/auth');
+const { validate } = require('../middleware/validate');
+const { body } = require('express-validator');
+
+const registerValidators = [
+  body('username').trim().isLength({ min: 3 }).withMessage('username must be at least 3 characters'),
+  body('email').isEmail().withMessage('A valid email is required'),
+  body('password').isLength({ min: 8 }).withMessage('password must be at least 8 characters'),
+  body('role').optional().isIn(['admin', 'manager']).withMessage("role must be 'admin' or 'manager'"),
+];
 
 // Helper: generate JWT token
 const generateToken = (id, role) => {
@@ -19,7 +28,7 @@ const generateToken = (id, role) => {
 // Body: { username, email, password, role }
 // NOTE: In production, restrict this endpoint so only admins can register new users
 // ─────────────────────────────────────────────────────────────
-router.post('/register', async (req, res) => {
+router.post('/register', registerValidators, validate, async (req, res) => {
   try {
     const { username, email, password, role, emp_id } = req.body;
 

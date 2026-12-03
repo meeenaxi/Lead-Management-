@@ -3,13 +3,22 @@ const router = express.Router();
 const Customer = require('../models/Customer');
 const Campaign = require('../models/Campaign');
 const { protect } = require('../middleware/auth');
+const { validate } = require('../middleware/validate');
+const { body } = require('express-validator');
+
+const customerValidators = [
+  body('customer_id').trim().notEmpty().withMessage('customer_id is required'),
+  body('name').trim().notEmpty().withMessage('name is required'),
+  body('phone').trim().notEmpty().withMessage('phone is required'),
+  body('email').optional({ checkFalsy: true }).isEmail().withMessage('email must be valid'),
+];
 
 // ─────────────────────────────────────────────────────────────
 // POST /api/customers
 // Register a new customer with attribution
 // Body: { customer_id, name, phone, email, acquisition: { source, referral_code } }
 // ─────────────────────────────────────────────────────────────
-router.post('/', protect, async (req, res) => {
+router.post('/', protect, customerValidators, validate, async (req, res) => {
   try {
     const { acquisition } = req.body;
 
@@ -75,6 +84,36 @@ router.get('/', protect, async (req, res) => {
 });
 
 // ─────────────────────────────────────────────────────────────
+// GET /api/customers/by-source/stats
+// Breakdown of customers by acquisition source
+//
+// NOTE: this is registered before GET /:customer_id on purpose. Express
+// matches routes in order, so if this came after /:customer_id, a request
+// to /by-source/stats would be matched as a lookup for customer_id
+// "by-source" and this route would never run.
+// ─────────────────────────────────────────────────────────────
+router.get('/by-source/stats', protect, async (req, res) => {
+  try {
+    const stats = await Customer.aggregate([
+      {
+        $group: {
+          _id: '$acquisition.source',
+          total_customers: { $sum: 1 },
+          total_revenue: { $sum: '$ride_stats.total_spent' },
+          total_rides: { $sum: '$ride_stats.total_rides' },
+          avg_spent: { $avg: '$ride_stats.total_spent' }
+        }
+      },
+      { $sort: { total_customers: -1 } }
+    ]);
+
+    res.status(200).json({ success: true, count: stats.length, data: stats });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Server error', error: error.message });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────
 // GET /api/customers/:customer_id
 // Get a single customer by their customer_id (not MongoDB _id)
 // ─────────────────────────────────────────────────────────────
@@ -101,31 +140,6 @@ router.put('/:customer_id', protect, async (req, res) => {
     );
     if (!customer) return res.status(404).json({ success: false, message: 'Customer not found' });
     res.status(200).json({ success: true, message: 'Customer updated', data: customer });
-  } catch (error) {
-    res.status(500).json({ success: false, message: 'Server error', error: error.message });
-  }
-});
-
-// ─────────────────────────────────────────────────────────────
-// GET /api/customers/by-source/stats
-// Breakdown of customers by acquisition source
-// ─────────────────────────────────────────────────────────────
-router.get('/by-source/stats', protect, async (req, res) => {
-  try {
-    const stats = await Customer.aggregate([
-      {
-        $group: {
-          _id: '$acquisition.source',
-          total_customers: { $sum: 1 },
-          total_revenue: { $sum: '$ride_stats.total_spent' },
-          total_rides: { $sum: '$ride_stats.total_rides' },
-          avg_spent: { $avg: '$ride_stats.total_spent' }
-        }
-      },
-      { $sort: { total_customers: -1 } }
-    ]);
-
-    res.status(200).json({ success: true, count: stats.length, data: stats });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Server error', error: error.message });
   }
