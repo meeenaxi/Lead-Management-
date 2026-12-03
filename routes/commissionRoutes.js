@@ -5,6 +5,9 @@ const CommissionPayment = require('../models/CommissionPayment');
 const Employee = require('../models/Employee');
 const PerformanceLog = require('../models/PerformanceLog');
 const { protect } = require('../middleware/auth');
+const { calculateCommission } = require('../utils/commissionCalculator');
+
+const MONTH_FORMAT = /^\d{4}-\d{2}$/;
 
 // ─────────────────────────────────────────────────────────────
 // COMMISSION RULES MANAGEMENT
@@ -94,19 +97,15 @@ router.post('/calculate', protect, async (req, res) => {
     if (!emp_id || !month) {
       return res.status(400).json({ success: false, message: 'emp_id and month are required' });
     }
-
-    // Validate month format
-    if (!/^\d{4}-\d{2}$/.test(month)) {
+    if (!MONTH_FORMAT.test(month)) {
       return res.status(400).json({ success: false, message: 'month must be in YYYY-MM format' });
     }
 
-    // 1. Find employee
     const employee = await Employee.findOne({ emp_id });
     if (!employee) {
       return res.status(404).json({ success: false, message: `No employee found with emp_id: ${emp_id}` });
     }
 
-    // 2. Find commission rule for this role
     const rule = await CommissionRule.findOne({ role: employee.role, is_active: true });
     if (!rule) {
       return res.status(404).json({
@@ -115,7 +114,6 @@ router.post('/calculate', protect, async (req, res) => {
       });
     }
 
-    // 3. Fetch all performance logs for this employee this month
     const [year, mon] = month.split('-');
     const startDate = new Date(year, mon - 1, 1);
     const endDate = new Date(year, mon, 0, 23, 59, 59);
@@ -132,74 +130,19 @@ router.post('/calculate', protect, async (req, res) => {
       });
     }
 
-    // 4. Calculate aggregates from logs
-    const totalDays = logs.length;
-    const presentDays = logs.filter(l => l.attendance.status === 'present').length;
-    const avgAchievement = parseFloat(
-      (logs.reduce((s, l) => s + l.targets.achievement_pct, 0) / totalDays).toFixed(1)
-    );
-    const totalRevenue = parseFloat(
-      logs.reduce((s, l) =>
-        s + l.call_center_metrics.revenue_generated + l.sales_metrics.revenue_generated
-      , 0).toFixed(2)
-    );
-    const totalIncentives = logs.reduce((s, l) => s + l.incentives_earned, 0);
+    const result = calculateCommission(rule, logs);
 
-    // 5. Calculate commission
-    const tierUsed = avgAchievement >= 100 ? 'tier_2' : 'tier_1';
-    const rateApplied = tierUsed === 'tier_2' ? rule.tier_2_rate : rule.tier_1_rate;
-
-    // Base commission = total revenue × rate %
-    const baseCommission = parseFloat(((totalRevenue * rateApplied) / 100).toFixed(2));
-
-    // Target bonus (flat) if avg achievement >= 100%
-    const targetBonus = avgAchievement >= 100 ? rule.target_bonus : 0;
-
-    // Gross before multiplier
-    let grossBeforeMultiplier = baseCommission + targetBonus + totalIncentives;
-
-    // Excellent performance multiplier if avg achievement >= 110%
-    const multiplier = avgAchievement >= 110 ? rule.excellent_multiplier : 1.0;
-    const excellentBonus = parseFloat(((grossBeforeMultiplier * multiplier) - grossBeforeMultiplier).toFixed(2));
-    let grossCommission = parseFloat((grossBeforeMultiplier + excellentBonus).toFixed(2));
-
-    // Apply min/max caps
-    if (grossCommission < rule.min_commission) grossCommission = rule.min_commission;
-    if (rule.max_commission !== null && grossCommission > rule.max_commission) {
-      grossCommission = rule.max_commission;
-    }
-
-    // TDS deduction
-    const tdsDeducted = parseFloat(((grossCommission * rule.tds_percent) / 100).toFixed(2));
-    const netCommission = parseFloat((grossCommission - tdsDeducted).toFixed(2));
-
-    // 6. Upsert commission payment record
     const commissionData = {
       emp_id,
       employee_name: employee.name,
       role: employee.role,
       month,
-      total_days_logged: totalDays,
-      present_days: presentDays,
-      avg_target_achievement_pct: avgAchievement,
-      total_revenue_generated: totalRevenue,
-      breakdown: {
-        tier_used: tierUsed,
-        rate_applied: rateApplied,
-        base_commission: baseCommission,
-        target_bonus: targetBonus,
-        excellent_bonus: excellentBonus,
-        gross_commission: grossCommission
-      },
-      gross_commission: grossCommission,
-      tds_percent: rule.tds_percent,
-      tds_deducted: tdsDeducted,
-      net_commission: netCommission,
+      ...result,
       status: 'calculated',
       calculated_by: req.user ? req.user.username : 'system'
     };
 
-    // Use findOneAndUpdate with upsert to avoid duplicates
+    // Upsert so re-calculating the same employee+month never creates duplicates.
     const payment = await CommissionPayment.findOneAndUpdate(
       { emp_id, month },
       commissionData,
@@ -221,32 +164,34 @@ router.post('/calculate', protect, async (req, res) => {
 });
 
 // POST /api/commission/calculate-all
-// Calculate commission for ALL employees for a given month
+// Calculate commission for ALL active employees for a given month
 // Body: { month }
 router.post('/calculate-all', protect, async (req, res) => {
   try {
     const { month } = req.body;
     if (!month) return res.status(400).json({ success: false, message: 'month is required' });
-    if (!/^\d{4}-\d{2}$/.test(month)) {
+    if (!MONTH_FORMAT.test(month)) {
       return res.status(400).json({ success: false, message: 'month must be in YYYY-MM format' });
     }
+
+    const [year, mon] = month.split('-');
+    const startDate = new Date(year, mon - 1, 1);
+    const endDate = new Date(year, mon, 0, 23, 59, 59);
 
     const employees = await Employee.find({ status: 'active' });
     const results = { success: [], failed: [] };
 
     for (const emp of employees) {
       try {
-        // Reuse the calculate logic by making an internal call
         const rule = await CommissionRule.findOne({ role: emp.role, is_active: true });
         if (!rule) {
           results.failed.push({ emp_id: emp.emp_id, reason: `No active rule for role: ${emp.role}` });
           continue;
         }
 
-        const [year, mon] = month.split('-');
         const logs = await PerformanceLog.find({
           emp_id: emp.emp_id,
-          date: { $gte: new Date(year, mon - 1, 1), $lte: new Date(year, mon, 0, 23, 59, 59) }
+          date: { $gte: startDate, $lte: endDate }
         });
 
         if (logs.length === 0) {
@@ -254,46 +199,23 @@ router.post('/calculate-all', protect, async (req, res) => {
           continue;
         }
 
-        const totalRevenue = logs.reduce((s, l) =>
-          s + l.call_center_metrics.revenue_generated + l.sales_metrics.revenue_generated, 0);
-        const avgAchievement = logs.reduce((s, l) => s + l.targets.achievement_pct, 0) / logs.length;
-        const tierUsed = avgAchievement >= 100 ? 'tier_2' : 'tier_1';
-        const rateApplied = tierUsed === 'tier_2' ? rule.tier_2_rate : rule.tier_1_rate;
-        const baseCommission = (totalRevenue * rateApplied) / 100;
-        const targetBonus = avgAchievement >= 100 ? rule.target_bonus : 0;
-        const totalIncentives = logs.reduce((s, l) => s + l.incentives_earned, 0);
-        let gross = baseCommission + targetBonus + totalIncentives;
-        const multiplier = avgAchievement >= 110 ? rule.excellent_multiplier : 1.0;
-        const excellentBonus = (gross * multiplier) - gross;
-        gross = parseFloat((gross + excellentBonus).toFixed(2));
-        if (gross < rule.min_commission) gross = rule.min_commission;
-        if (rule.max_commission !== null && gross > rule.max_commission) gross = rule.max_commission;
-        const tdsDeducted = parseFloat(((gross * rule.tds_percent) / 100).toFixed(2));
-        const net = parseFloat((gross - tdsDeducted).toFixed(2));
+        const result = calculateCommission(rule, logs);
 
-        await CommissionPayment.findOneAndUpdate(
+        const payment = await CommissionPayment.findOneAndUpdate(
           { emp_id: emp.emp_id, month },
           {
             emp_id: emp.emp_id,
             employee_name: emp.name,
             role: emp.role,
             month,
-            total_days_logged: logs.length,
-            present_days: logs.filter(l => l.attendance.status === 'present').length,
-            avg_target_achievement_pct: parseFloat(avgAchievement.toFixed(1)),
-            total_revenue_generated: parseFloat(totalRevenue.toFixed(2)),
-            breakdown: { tier_used: tierUsed, rate_applied: rateApplied, base_commission: parseFloat(baseCommission.toFixed(2)), target_bonus: targetBonus, excellent_bonus: parseFloat(excellentBonus.toFixed(2)), gross_commission: gross },
-            gross_commission: gross,
-            tds_percent: rule.tds_percent,
-            tds_deducted: tdsDeducted,
-            net_commission: net,
+            ...result,
             status: 'calculated',
             calculated_by: req.user ? req.user.username : 'system'
           },
-          { new: true, upsert: true }
+          { new: true, upsert: true, runValidators: true }
         );
 
-        results.success.push({ emp_id: emp.emp_id, name: emp.name, net_commission: net });
+        results.success.push({ emp_id: emp.emp_id, name: emp.name, net_commission: payment.net_commission });
       } catch (err) {
         results.failed.push({ emp_id: emp.emp_id, reason: err.message });
       }
@@ -317,37 +239,12 @@ router.post('/calculate-all', protect, async (req, res) => {
 // COMMISSION HISTORY & QUERIES
 // ─────────────────────────────────────────────────────────────
 
-// GET /api/commission/:emp_id
-// Get all commission records for a specific employee
-router.get('/:emp_id', protect, async (req, res) => {
-  try {
-    const { emp_id } = req.params;
-
-    const employee = await Employee.findOne({ emp_id });
-    if (!employee) {
-      return res.status(404).json({ success: false, message: `No employee found with emp_id: ${emp_id}` });
-    }
-
-    const commissions = await CommissionPayment.find({ emp_id }).sort({ month: -1 });
-
-    const totalNet = commissions.reduce((s, c) => s + c.net_commission, 0);
-
-    res.status(200).json({
-      success: true,
-      employee: { emp_id, name: employee.name, role: employee.role },
-      total_records: commissions.length,
-      total_net_commission_all_time: parseFloat(totalNet.toFixed(2)),
-      data: commissions
-    });
-
-  } catch (error) {
-    res.status(500).json({ success: false, message: 'Server error', error: error.message });
-  }
-});
-
 // GET /api/commission/month/:month
 // Get all commission records for a given month (all employees)
 // Example: /api/commission/month/2025-02
+//
+// NOTE: registered before GET /:emp_id below, or Express would match
+// "/month/2025-02" as a lookup for emp_id "month".
 router.get('/month/:month', protect, async (req, res) => {
   try {
     const { month } = req.params;
@@ -402,6 +299,34 @@ router.put('/status/:id', protect, async (req, res) => {
       success: true,
       message: `Commission status updated to ${status}`,
       data: payment
+    });
+
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Server error', error: error.message });
+  }
+});
+
+// GET /api/commission/:emp_id
+// Get all commission records for a specific employee
+router.get('/:emp_id', protect, async (req, res) => {
+  try {
+    const { emp_id } = req.params;
+
+    const employee = await Employee.findOne({ emp_id });
+    if (!employee) {
+      return res.status(404).json({ success: false, message: `No employee found with emp_id: ${emp_id}` });
+    }
+
+    const commissions = await CommissionPayment.find({ emp_id }).sort({ month: -1 });
+
+    const totalNet = commissions.reduce((s, c) => s + c.net_commission, 0);
+
+    res.status(200).json({
+      success: true,
+      employee: { emp_id, name: employee.name, role: employee.role },
+      total_records: commissions.length,
+      total_net_commission_all_time: parseFloat(totalNet.toFixed(2)),
+      data: commissions
     });
 
   } catch (error) {

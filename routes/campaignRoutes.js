@@ -3,12 +3,22 @@ const router = express.Router();
 const Campaign = require('../models/Campaign');
 const Customer = require('../models/Customer');
 const { protect } = require('../middleware/auth');
+const { validate } = require('../middleware/validate');
+const { body } = require('express-validator');
+
+const campaignValidators = [
+  body('name').trim().notEmpty().withMessage('name is required'),
+  body('type').isIn(['digital', 'referral', 'offline', 'social_media', 'sms', 'email']).withMessage('invalid campaign type'),
+  body('budget.total').isFloat({ min: 0 }).withMessage('budget.total must be a non-negative number'),
+  body('start_date').isISO8601().withMessage('start_date must be a valid date'),
+  body('end_date').isISO8601().withMessage('end_date must be a valid date'),
+];
 
 // ─────────────────────────────────────────────────────────────
 // POST /api/campaigns
 // Create a new marketing campaign
 // ─────────────────────────────────────────────────────────────
-router.post('/', protect, async (req, res) => {
+router.post('/', protect, campaignValidators, validate, async (req, res) => {
   try {
     const campaign = new Campaign({ ...req.body, created_by: req.user?.username });
     const saved = await campaign.save();
